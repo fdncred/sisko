@@ -6,27 +6,21 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use nu_cli::{add_cli_context, eval_config_contents, gather_parent_env_vars};
-use nu_cmd_extra::add_extra_command_context;
-use nu_cmd_lang::create_default_context;
+use anyhow::Result;
 use nu_color_config::StyleComputer;
-use nu_command::add_shell_command_context;
-use nu_config::{CliOverrides, SystemEnv, resolve_paths};
 use nu_engine::eval_block_with_early_return;
 use nu_engine::scope::ScopeData;
 use nu_parser::parse;
 use nu_protocol::debugger::WithoutDebug;
 use nu_protocol::engine::{EngineState, Stack, StateWorkingSet};
-use nu_protocol::{PipelineData, Signals, Span, Type, Value};
-use nu_std::load_standard_library;
+use nu_protocol::{PipelineData, Span, Value};
 use nu_utils::get_ls_colors;
 
 use crate::color::Rgb;
 use crate::result::{Cell, CellKind, ResultBody, ResultId, ResultStatus, ResultStore, SortKey};
+use crate::startup;
 
 const DEFAULT_RESULT_CAP: usize = 10;
-const NU_VERSION: &str = "0.115.0";
 
 /// Request sent to the engine thread.
 pub enum EngineRequest {
@@ -140,8 +134,8 @@ fn run_engine(
     evt_tx: Sender<EngineEvent>,
     interrupt: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut engine_state = boot_engine(interrupt, true)?;
-    let mut stack = Stack::new();
+    let (mut engine_state, mut stack) = startup::boot(interrupt, true)?;
+    startup::before_prompt(&mut engine_state, &mut stack);
     let _ = evt_tx.send(EngineEvent::Ready(snapshot(&engine_state)));
 
     while let Ok(request) = req_rx.recv() {
@@ -155,8 +149,12 @@ fn run_engine(
                 let _ = evt_tx.send(EngineEvent::Parse(report));
             }
             EngineRequest::Eval { id, source } => {
+                startup::before_execution(&mut engine_state, &mut stack, &source);
                 let report = eval_source(&mut engine_state, &mut stack, id, &source);
+                let failed = report.status != ResultStatus::Succeeded;
+                startup::after_execution(&mut stack, report.duration, failed);
                 let _ = evt_tx.send(EngineEvent::Eval(report));
+                startup::before_prompt(&mut engine_state, &mut stack);
             }
             EngineRequest::ScopeCommands => {
                 let store = collect_command_store(&engine_state);
@@ -172,35 +170,6 @@ fn run_engine(
     Ok(())
 }
 
-fn boot_engine(interrupt: Arc<AtomicBool>, load_user_config: bool) -> Result<EngineState> {
-    let mut engine_state = create_default_context();
-    engine_state = add_shell_command_context(engine_state);
-    engine_state = add_extra_command_context(engine_state);
-    engine_state = add_cli_context(engine_state);
-    attach_interrupt(&mut engine_state, interrupt);
-
-    let cwd = std::env::current_dir().context("current directory")?;
-    gather_parent_env_vars(&mut engine_state, cwd.as_ref());
-
-    if let Ok((dirs, _)) = resolve_paths(&SystemEnv, &CliOverrides::default()) {
-        engine_state.config_dirs = dirs;
-        engine_state.generate_nu_constant();
-        load_standard_library(&mut engine_state)
-            .map_err(|err| anyhow::anyhow!("load std library: {err}"))?;
-        if load_user_config {
-            let mut stack = Stack::new();
-            seed_lib_dirs(&mut engine_state)?;
-            let env_path = engine_state.config_dirs.env_file.to_path_buf();
-            let config_path = engine_state.config_dirs.config_file.to_path_buf();
-            eval_config_contents(env_path, &mut engine_state, &mut stack, false);
-            eval_config_contents(config_path, &mut engine_state, &mut stack, false);
-            engine_state.generate_nu_constant();
-        }
-    }
-
-    Ok(engine_state)
-}
-
 fn snapshot(engine_state: &EngineState) -> EngineSnapshot {
     let config = engine_state.get_config();
     let mut color_config = Vec::new();
@@ -210,7 +179,7 @@ fn snapshot(engine_state: &EngineState) -> EngineSnapshot {
         }
     }
     EngineSnapshot {
-        nu_version: NU_VERSION.into(),
+        nu_version: startup::nu_version(),
         config_path: engine_state
             .config_dirs
             .config_file
@@ -237,83 +206,6 @@ fn color_name(value: &Value) -> Option<String> {
         }),
         _ => None,
     }
-}
-
-/// Official `nu` publishes `$NU_LIB_DIRS` and `$env.NU_LIB_DIRS` before `env.nu`
-/// / `config.nu` so parse-time `source defs.nu` can resolve through the scripts dir.
-fn seed_lib_dirs(engine_state: &mut EngineState) -> Result<()> {
-    let mut paths = Vec::new();
-    collect_existing_lib_dirs(engine_state, &mut paths);
-
-    let dirs = &engine_state.config_dirs;
-    for path in [
-        dirs.config_home.join("scripts"),
-        dirs.config_home.clone(),
-        dirs.data_home.join("completions"),
-    ] {
-        push_unique_path(&mut paths, path.display().to_string());
-    }
-
-    install_lib_dirs(engine_state, &paths)
-}
-
-fn collect_existing_lib_dirs(engine_state: &EngineState, paths: &mut Vec<String>) {
-    let Some(val) = engine_state.get_env_var("NU_LIB_DIRS") else {
-        return;
-    };
-    match val {
-        Value::List { vals, .. } => {
-            for value in vals {
-                if let Ok(s) = value.as_str() {
-                    push_unique_path(paths, s.to_string());
-                }
-            }
-        }
-        Value::String { val, .. } => {
-            let seps: &[char] = if cfg!(windows) { &[';'] } else { &[':'] };
-            for part in val.split(seps) {
-                let part = part.trim();
-                if !part.is_empty() {
-                    push_unique_path(paths, part.to_string());
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn push_unique_path(paths: &mut Vec<String>, path: String) {
-    if !path.is_empty() && !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
-}
-
-fn install_lib_dirs(engine_state: &mut EngineState, paths: &[String]) -> Result<()> {
-    let span = Span::unknown();
-    let values: Vec<Value> = paths
-        .iter()
-        .map(|path| Value::string(path.clone(), span))
-        .collect();
-    let list = Value::list(values, span);
-
-    engine_state.add_env_var("NU_LIB_DIRS".into(), list.clone());
-
-    let mut working_set = StateWorkingSet::new(engine_state);
-    let var_id = working_set.add_variable(
-        b"$NU_LIB_DIRS".into(),
-        span,
-        Type::List(Box::new(Type::String)),
-        false,
-    );
-    working_set.set_variable_const_val(var_id, list);
-    engine_state
-        .merge_delta(working_set.render())
-        .context("merge NU_LIB_DIRS")?;
-    Ok(())
-}
-
-fn attach_interrupt(engine_state: &mut EngineState, interrupt: Arc<AtomicBool>) {
-    engine_state.set_signals(Signals::new(interrupt));
 }
 
 fn parse_source(engine_state: &EngineState, source: &str) -> ParseReport {
@@ -933,7 +825,7 @@ fn value_cell(
         ),
         Value::Date { val, .. } => (
             CellKind::Date,
-            SortKey::Int(val.timestamp_nanos_opt().unwrap_or(0)),
+            SortKey::Int(i64::try_from(val.unix_nanos()).unwrap_or(0)),
             value.to_abbreviated_string(config),
         ),
         Value::Closure { .. } => (
@@ -1156,6 +1048,11 @@ pub fn result_cap() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nu_cmd_lang::create_default_context;
+
+    fn boot(with_startup_files: bool) -> (EngineState, Stack) {
+        startup::boot(Arc::new(AtomicBool::new(false)), with_startup_files).expect("boot engine")
+    }
 
     #[test]
     fn empty_source_is_incomplete() {
@@ -1166,7 +1063,7 @@ mod tests {
 
     #[test]
     fn format_number_is_registered() {
-        let engine = boot_engine(Arc::new(AtomicBool::new(false)), false).expect("boot");
+        let engine = boot(false).0;
         let report = parse_source(&engine, "42 | format number");
         assert!(
             report.error.is_none(),
@@ -1192,8 +1089,7 @@ mod tests {
 
     #[test]
     fn eval_math_pipeline() {
-        let mut engine = boot_engine(Arc::new(AtomicBool::new(false)), false).expect("boot engine");
-        let mut stack = Stack::new();
+        let (mut engine, mut stack) = boot(false);
         let report = eval_source(&mut engine, &mut stack, ResultId(1), "1 + 1");
         assert_eq!(report.status, ResultStatus::Succeeded);
         match report.body {
@@ -1204,7 +1100,7 @@ mod tests {
 
     #[test]
     fn user_config_can_source_defs_nu() {
-        let engine = boot_engine(Arc::new(AtomicBool::new(false)), true).expect("boot with config");
+        let engine = boot(true).0;
         let defs = engine
             .config_dirs
             .config_home
@@ -1227,7 +1123,7 @@ mod tests {
 
     #[test]
     fn source_resolves_via_seeded_lib_dirs() {
-        let mut engine = boot_engine(Arc::new(AtomicBool::new(false)), false).expect("boot engine");
+        let mut engine = boot(false).0;
         let dir = std::env::temp_dir().join(format!("sisko-lib-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp lib dir");
         std::fs::write(
@@ -1235,7 +1131,8 @@ mod tests {
             "export-env { $env.SISKO_DEFS = 'ok' }\n",
         )
         .expect("write defs.nu");
-        install_lib_dirs(&mut engine, &[dir.display().to_string()]).expect("install lib dirs");
+        startup::install_lib_dirs(&mut engine, &[dir.display().to_string()])
+            .expect("install lib dirs");
 
         let report = parse_source(&engine, "source defs.nu");
         assert!(
@@ -1274,7 +1171,7 @@ mod tests {
 
     #[test]
     fn scope_variables_query_returns_rows() {
-        let engine = boot_engine(Arc::new(AtomicBool::new(false)), false).expect("boot");
+        let engine = boot(false).0;
         let stack = Stack::new();
         let commands = collect_command_store(&engine);
         assert!(

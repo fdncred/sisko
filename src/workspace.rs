@@ -514,6 +514,10 @@ impl Workspace {
                         self.cache_text_lines(id, &text);
                     }
                     self.refresh_result_table(cx);
+                    // A command or its `pre_execution` hooks can define commands and variables.
+                    if self.help_open {
+                        self.engine.scope_commands();
+                    }
                     if self.variables_open {
                         self.engine.scope_variables();
                     }

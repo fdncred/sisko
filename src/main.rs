@@ -8,7 +8,7 @@ use sisko::engine::spawn_engine;
 use sisko::workspace::Workspace;
 
 fn main() {
-    let app = gpui_platform::application().with_assets(gpui_component_assets::Assets);
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
 
     app.run(move |cx| {
         gpui_component::init(cx);

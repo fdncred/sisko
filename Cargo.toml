@@ -8,24 +8,70 @@ repository = "https://github.com/fdncred/sisko"
 readme = "README.md"
 
 [dependencies]
-anyhow = "1"
-gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component" }
-lscolors = { version = "0.21", default-features = false, features = ["nu-ansi-term"] }
-nu-ansi-term = "0.50"
-nu-cli = { version = "0.115", features = ["sqlite"] }
-nu-cmd-extra = "0.115"
-nu-cmd-lang = "0.115"
-nu-color-config = "0.115"
-nu-command = { version = "0.115", features = ["sqlite"] }
-nu-config = "0.115"
-nu-std = "0.115"
-nu-engine = "0.115"
-nu-parser = "0.115"
-nu-protocol = { version = "0.115", features = ["sqlite"] }
-nu-utils = "0.115"
+anyhow = "1.0.105"
+# gpui-component builds on the crates.io `gpui-pre` snapshots of Zed's GPUI, so these must
+# resolve to the same `gpui-pre` version that gpui-component pins.
+gpui = { package = "gpui-pre", version = "0.3" }
+# `runtime_shaders` compiles the Metal shaders at startup, so building does not need Xcode's
+# separately installed Metal Toolchain.
+gpui_platform = { package = "gpui-pre-platform", version = "0.3", features = [
+    "font-kit",
+    "runtime_shaders",
+] }
+# Held at the last revision before gpui-component required notify 9.0.0 (longbridge/gpui-component
+# #4210): nu-command pins notify =9.0.0-rc.4 for fff-search 0.11.0, which does not build against
+# notify 9.0.0. Unpin once nu-command moves to an fff-search that builds on notify 9.0.0.
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "15dff1398b3044d76ac88556a59b51547215d17a" }
+gpui-kit-assets = { git = "https://github.com/longbridge/gpui-component", rev = "15dff1398b3044d76ac88556a59b51547215d17a" }
+lscolors = { version = "0.21.0", default-features = false, features = [
+    "nu-ansi-term",
+] }
+nu-ansi-term = "0.50.3"
+# Features and command crates mirror the `nu` binary, so startup files parse against the same
+# command set and registered plugins load.
+nu-cli = { version = "0.117.0", features = ["plugin", "sqlite"] }
+nu-cmd-base = "0.117.0"
+nu-cmd-extra = "0.117.0"
+nu-cmd-lang = { version = "0.117.0", features = ["plugin"] }
+nu-cmd-plugin = "0.117.0"
+nu-color-config = "0.117.0"
+nu-command = { version = "0.117.0", features = ["plugin", "sqlite", "trash-support"] }
+nu-config = { version = "0.117.0", features = ["plugin"] }
+nu-engine = { version = "0.117.0", features = ["plugin"] }
+nu-experimental = "0.117.0"
+nu-explore = "0.117.0"
+nu-parser = { version = "0.117.0", features = ["plugin"] }
+nu-protocol = { version = "0.117.0", features = ["plugin", "sqlite"] }
+nu-std = "0.117.0"
+nu-tui = "0.117.0"
+nu-utils = "0.117.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# Build against nushell's main branch instead of the crates.io release. The nu crates these depend
+# on come from the same checkout through their workspace path dependencies.
+[patch.crates-io]
+nu-cli = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-cmd-base = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-cmd-extra = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-cmd-lang = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-cmd-plugin = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-color-config = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-command = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-config = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-engine = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-experimental = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-explore = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-parser = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-protocol = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-std = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-tui = { git = "https://github.com/nushell/nushell", branch = "main" }
+nu-utils = { git = "https://github.com/nushell/nushell", branch = "main" }
+# nushell's workspace patches reedline to git as well: crates.io reedline links an older sqlite3
+# than nu-command on main. Pinned to the revision in nushell main's Cargo.lock, because reedline's
+# main branch can be ahead of what nu-cli compiles against; bump it when nushell bumps it.
+reedline = { git = "https://github.com/nushell/reedline", rev = "67c15b6e6c8996a72eaea8e167c43d3b9ad31411" }
 
 [profile.dev]
 opt-level = 1
